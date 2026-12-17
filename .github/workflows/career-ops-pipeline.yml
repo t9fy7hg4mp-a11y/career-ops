@@ -1,0 +1,152 @@
+name: Career-Ops Pipeline
+
+# Run daily scan + evaluation pipeline
+# Triggers: schedule (daily 8am UTC), manual dispatch, or on push to main (optional)
+
+on:
+  schedule:
+    - cron: '0 8 * * *'  # Daily at 8am UTC (6am SAST / 10am SAST in summer)
+  workflow_dispatch:
+    inputs:
+      company:
+        description: 'Optional: specific company to scan (e.g. "Ozow,Supabase")'
+        required: false
+        type: string
+      limit:
+        description: 'Max offers to evaluate (default: all)'
+        required: false
+        type: string
+        default: '10'
+
+permissions:
+  contents: read
+  # Need write to commit updated pipeline.md, scan-history.tsv, applications.md
+  # Enable if you want the workflow to commit results back:
+  # contents: write
+
+jobs:
+  scan-and-evaluate:
+    name: Scan & Evaluate
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # Use the career-ops container for Playwright + Go + LaTeX
+    container:
+      image: mcr.microsoft.com/playwright:v1.65.2-jammy
+      options: --shm-size=1g
+
+    env:
+      # Add your API keys as GitHub repository secrets:
+      # OPENROUTER_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      NODE_ENV: production
+      PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
+      # For OpenRouter runner to work headless
+      CAREER_OPS_CLI: openrouter-runner
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Verify Playwright Chromium
+        run: npx playwright install chromium --dry-run && echo "Chromium available"
+
+      - name: Run scan with verification
+        id: scan
+        run: |
+          if [ -n "${{ github.event.inputs.company }}" ]; then
+            node scan.mjs --verify --company "${{ github.event.inputs.company }}"
+          else
+            node scan.mjs --verify
+          fi
+        env:
+          CAREER_OPS_HTTP_CACHE: 1
+
+      - name: Run pipeline evaluation
+        id: pipeline
+        if: always()
+        run: |
+          LIMIT="${{ github.event.inputs.limit }}"
+          if [ "$LIMIT" != "10" ]; then
+            node openrouter-runner.mjs pipeline --limit "$LIMIT"
+          else
+            node openrouter-runner.mjs pipeline
+          fi
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+
+      - name: Upload reports as artifacts
+        if: always()
+        uses: actions/upload-artifact@4cec3d8aa04e39d1a6839687c725c68d7b38c0c7
+        with:
+          name: career-ops-reports
+          path: |
+            reports/
+            output/
+            data/applications.md
+            data/scan-history.tsv
+            data/pipeline.md
+          retention-days: 30
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "## Career-Ops Pipeline Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          if [ -f data/applications.md ]; then
+            echo "### Tracker" >> $GITHUB_STEP_SUMMARY
+            head -20 data/applications.md >> $GITHUB_STEP_SUMMARY
+          fi
+          if [ -f data/pipeline.md ]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### Pipeline (Pending)" >> $GITHUB_STEP_SUMMARY
+            grep "^- \[ \]" data/pipeline.md | head -10 >> $GITHUB_STEP_SUMMARY
+          fi
+
+  # Optional: Commit updated data files back to repo
+  # Enable by uncommenting and adding `contents: write` permission
+  # commit-results:
+  #   name: Commit Results
+  #   needs: scan-and-evaluate
+  #   if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+  #   runs-on: ubuntu-latest
+  #   permissions:
+  #     contents: write
+  #   steps:
+  #     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+  #     - name: Configure Git
+  #       run: |
+  #         git config user.name "github-actions[bot]"
+  #         git config user.email "github-actions[bot]@users.noreply.github.com"
+  #     - name: Download artifacts
+  #       uses: actions/download-artifact@4cec3d8aa04e39d1a6839687c725c68d7b38c0c7
+  #       with:
+  #         name: career-ops-reports
+  #         path: artifacts
+  #     - name: Copy data files
+  #       run: |
+  #         cp -r artifacts/data/* data/ 2>/dev/null || true
+  #         cp -r artifacts/reports/* reports/ 2>/dev/null || true
+  #         cp -r artifacts/output/* output/ 2>/dev/null || true
+  #     - name: Commit and push
+  #       run: |
+  #         git add data/ reports/ output/
+  #         if git diff --cached --quiet; then
+  #           echo "No changes to commit"
+  #         else
+  #           git commit -m "chore: career-ops pipeline results $(date -u +'%Y-%m-%d %H:%M UTC')"
+  #           git push
+  #         fi
